@@ -177,11 +177,14 @@ def create_chat_completion_router(  # noqa: PLR0913, C901
         if isinstance(result, str):
             return chat_completion_response(result, resp_id, chat_req.model)
 
+        stream_options = chat_req.stream_options
+        include_usage = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
+
         if isinstance(result, Generator):
-            return create_sync_streaming_response(result, resp_id, chat_req.model, _chunk_mapper)
+            return create_sync_streaming_response(result, resp_id, chat_req.model, _chunk_mapper, include_usage)
 
         if isinstance(result, AsyncGenerator):
-            return create_async_streaming_response(result, resp_id, chat_req.model, _chunk_mapper)
+            return create_async_streaming_response(result, resp_id, chat_req.model, _chunk_mapper, include_usage)
 
         raise HTTPException(status_code=500, detail="Unsupported response type from completion")
 

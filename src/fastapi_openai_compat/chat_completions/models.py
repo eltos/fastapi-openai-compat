@@ -117,6 +117,13 @@ class ChatRequest(OpenAIBaseModel):
         default=False,
         description="If true, the response is streamed back as server-sent events (SSE).",
     )
+    stream_options: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Options for streaming responses. If `include_usage` is true, an additional final chunk "
+            "with empty `choices` and the total token `usage` is streamed at the end of the stream."
+        ),
+    )
 
     model_config = ConfigDict(
         extra="allow",
