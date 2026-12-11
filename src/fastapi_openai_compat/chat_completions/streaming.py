@@ -112,6 +112,12 @@ def _normalize_usage(raw: Any) -> dict[str, Any] | None:
     completion = raw.get("completion_tokens", raw.get("output_tokens"))
     completion_details = raw.get("completion_tokens_details", raw.get("output_tokens_details"))
     total = raw.get("total_tokens")
+    if any(
+        isinstance(count, bool) or not isinstance(count, int) or count < 0
+        for count in (prompt, completion, total)
+        if count is not None
+    ):
+        return None
     if prompt is None and completion is None and total is None:
         return None
     if total is None:
@@ -123,7 +129,7 @@ def _normalize_usage(raw: Any) -> dict[str, Any] | None:
     }
     for key, details in (("prompt_tokens_details", prompt_details), ("completion_tokens_details", completion_details)):
         if isinstance(details, dict):
-            usage[key] = {k: v for k, v in details.items() if isinstance(v, int)}
+            usage[key] = {k: v for k, v in details.items() if not isinstance(v, bool) and isinstance(v, int) and v >= 0}
     return usage
 
 
@@ -229,7 +235,8 @@ def create_sync_streaming_response(
         has_explicit_finish = False
         total_usage: dict[str, Any] | None = None
         for chunk in result:
-            total_usage = _get_usage_cumulative(total_usage, chunk)
+            if include_usage:
+                total_usage = _get_usage_cumulative(total_usage, chunk)
             if isinstance(chunk, ChatCompletion):
                 yield _completion_to_sse(chunk)
             elif _is_custom_event(chunk):
@@ -301,7 +308,8 @@ def create_async_streaming_response(
         has_explicit_finish = False
         total_usage: dict[str, Any] | None = None
         async for chunk in result:
-            total_usage = _get_usage_cumulative(total_usage, chunk)
+            if include_usage:
+                total_usage = _get_usage_cumulative(total_usage, chunk)
             if isinstance(chunk, ChatCompletion):
                 yield _completion_to_sse(chunk)
             elif _is_custom_event(chunk):

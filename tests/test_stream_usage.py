@@ -133,3 +133,30 @@ async def test_usage_normalized(http_client):
     }
     assert _normalize_usage({"junk": 1}) is None
     assert _normalize_usage("nope") is None
+
+
+@pytest.mark.parametrize("key", ["prompt_tokens", "completion_tokens", "total_tokens"])
+@pytest.mark.parametrize("value", ["7", True, -1, 1.5, [], {}])
+def test_invalid_token_counts_are_rejected(key, value, caplog):
+    from fastapi_openai_compat.chat_completions.streaming import _normalize_usage
+
+    raw = {"prompt_tokens": 7, "completion_tokens": 2, key: value}
+    assert _normalize_usage(raw) is None
+
+
+def test_invalid_detail_counts_are_omitted(caplog):
+    from fastapi_openai_compat.chat_completions.streaming import _normalize_usage
+
+    raw = {
+        "prompt_tokens": 7,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 3, "bad": "7", "boolean": True, "negative": -1},
+        "completion_tokens_details": {"reasoning_tokens": 1, "bad": []},
+    }
+    assert _normalize_usage(raw) == {
+        "prompt_tokens": 7,
+        "completion_tokens": 2,
+        "total_tokens": 9,
+        "prompt_tokens_details": {"cached_tokens": 3},
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
