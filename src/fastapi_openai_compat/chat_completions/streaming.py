@@ -210,19 +210,30 @@ class _StreamState:
         self.usage = _UsageTracker() if include_usage else None
         self.has_non_completion_chunks = False
         self.has_explicit_finish = False
+        self._id_locked = False
+
+    def _completion(self, chunk: ChatCompletion) -> Generator[str, None, None]:
+        if not self._id_locked:
+            self.resp_id = chunk.id
+        if not chunk.choices and chunk.usage is not None:
+            return
+        self._id_locked = True
+        yield _completion_to_sse(chunk.model_copy(update={"usage": None}))
 
     def process(self, chunk: Any) -> Generator[str, None, None]:
         if self.usage is not None:
             self.usage.add(chunk)
 
         if isinstance(chunk, ChatCompletion):
-            yield _completion_to_sse(chunk)
+            yield from self._completion(chunk)
         elif _is_custom_event(chunk):
             yield event_to_sse_msg(chunk.to_event_dict())
         elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
+            self._id_locked = True
             yield _reasoning_chunk_to_sse(reasoning_text, self.resp_id, self.model_name, created=self.created)
             self.has_non_completion_chunks = True
         elif _has_tool_calls(chunk):
+            self._id_locked = True
             yield _tool_calls_chunk_to_sse(chunk, self.resp_id, self.model_name, created=self.created)
             self.has_non_completion_chunks = True
             if _get_finish_reason(chunk) is not None:
@@ -230,6 +241,7 @@ class _StreamState:
         else:
             finish_reason = _get_finish_reason(chunk)
             content = self.chunk_mapper(chunk)
+            self._id_locked = True
             yield create_sse_data_msg(
                 resp_id=self.resp_id,
                 model_name=self.model_name,
