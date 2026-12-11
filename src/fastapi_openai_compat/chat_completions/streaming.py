@@ -128,10 +128,37 @@ class _UsageTracker:
 
     def __init__(self) -> None:
         self._total: dict[str, Any] | None = None
+        self._anthropic: dict[str, Any] = {}
+
+    def _flush_anthropic(self) -> None:
+        self._total = _add_usage(self._total, _normalize_usage(self._anthropic))
+        self._anthropic = {}
+
+    def _update_anthropic(self, raw: Any) -> None:
+        if not isinstance(raw, dict):
+            return
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                previous = self._anthropic.get(key)
+                self._anthropic[key] = {**(previous if isinstance(previous, dict) else {}), **value}
+            elif value is not None:
+                self._anthropic[key] = value
 
     def add(self, chunk: Any) -> None:
         """Track usage, respecting Anthropic's cumulative message-delta events."""
         meta = getattr(chunk, "meta", None)
+        if isinstance(meta, dict):
+            event_type = meta.get("type")
+            if event_type == "message_start" and isinstance(meta.get("message"), dict):
+                self._flush_anthropic()
+                self._update_anthropic(meta["message"].get("usage"))
+                return
+            if event_type == "message_delta":
+                self._update_anthropic(meta.get("usage"))
+                return
+            if event_type == "message_stop":
+                self._flush_anthropic()
+                return
         raw = getattr(chunk, "usage", None)
         if not raw and isinstance(meta, dict):
             raw = meta.get("usage")
@@ -139,6 +166,7 @@ class _UsageTracker:
 
     def pop(self) -> dict[str, Any] | None:
         """Return and clear the accumulated usage, including an unfinished message."""
+        self._flush_anthropic()
         total, self._total = self._total, None
         return total
 

@@ -231,6 +231,79 @@ async def test_haystack_openai_usage_only_chunk_is_not_forwarded(mode, include_u
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_anthropic_snapshots_are_merged_per_call_and_summed(mode):
+    chunks = [
+        StreamingChunk(
+            content="", start=True, meta={"type": "message_start", "message": {"usage": {"input_tokens": 5}}}
+        ),
+        StreamingChunk(content="first"),
+        StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": 3}}),
+        StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": 4}}),
+        StreamingChunk(content="", meta={"type": "message_stop"}),
+        StreamingChunk(
+            content="", start=True, meta={"type": "message_start", "message": {"usage": {"input_tokens": 8}}}
+        ),
+        StreamingChunk(content="second"),
+        StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": 2}}),
+        StreamingChunk(content="", meta={"type": "message_stop"}),
+    ]
+    events = await _stream_events(chunks, mode, True)
+    assert events[-1]["usage"] == {"prompt_tokens": 13, "completion_tokens": 6, "total_tokens": 19}
+
+
+def test_usage_tracker_flushes_unfinished_anthropic_message_and_resets():
+    from fastapi_openai_compat.chat_completions.streaming import _UsageTracker
+
+    tracker = _UsageTracker()
+    tracker.add(StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": 4}}))
+    assert tracker.pop() == {"prompt_tokens": 0, "completion_tokens": 4, "total_tokens": 4}
+    assert tracker.pop() is None
+
+
+def test_anthropic_snapshots_merge_partial_fields_before_validation():
+    from fastapi_openai_compat.chat_completions.streaming import _UsageTracker
+
+    tracker = _UsageTracker()
+    tracker.add(
+        StreamingChunk(
+            content="",
+            meta={
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 2}}},
+            },
+        )
+    )
+    tracker.add(
+        StreamingChunk(
+            content="",
+            meta={
+                "type": "message_delta",
+                "usage": {
+                    "input_tokens": None,
+                    "output_tokens": 4,
+                    "input_tokens_details": {"other_tokens": 1},
+                    "extra": "preserved",
+                },
+            },
+        )
+    )
+    assert tracker.pop() == {
+        "prompt_tokens": 5,
+        "completion_tokens": 4,
+        "total_tokens": 9,
+        "prompt_tokens_details": {"cached_tokens": 2, "other_tokens": 1},
+    }
+
+
+def test_invalid_anthropic_snapshot_is_validated_when_flushed():
+    from fastapi_openai_compat.chat_completions.streaming import _UsageTracker
+
+    tracker = _UsageTracker()
+    tracker.add(StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": "4"}}))
+    assert tracker.pop() is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_usage_disabled_does_not_read_chunk_usage(mode):
     class Chunk:
         content = "hello"
