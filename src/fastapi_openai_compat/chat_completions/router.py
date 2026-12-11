@@ -177,7 +177,7 @@ def create_chat_completion_router(  # noqa: PLR0913, C901
         if isinstance(result, str):
             return chat_completion_response(result, resp_id, chat_req.model)
 
-        stream_options = chat_req.stream_options
+        stream_options = getattr(chat_req, "stream_options", None)
         include_usage = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
 
         if isinstance(result, Generator):
