@@ -39,7 +39,7 @@ def create_sse_data_msg(
     return f"data: {response.model_dump_json()}\n\n"
 
 
-def create_see_usage_msg(usage: dict[str, Any], resp_id: str, model_name: str, created: int | None = None) -> str:
+def create_sse_usage_msg(usage: dict[str, Any], resp_id: str, model_name: str, created: int | None = None) -> str:
     """Build the final usage-only chunk (``choices: []``) for ``stream_options.include_usage``."""
     response = ChatCompletion(
         id=resp_id,
@@ -190,7 +190,7 @@ def _final_messages(
     if needs_stop:
         yield create_sse_data_msg(resp_id=resp_id, model_name=model_name, finish_reason="stop", created=created)
     if usage is not None:
-        yield create_see_usage_msg(usage, resp_id, model_name, created=created)
+        yield create_sse_usage_msg(usage, resp_id, model_name, created=created)
 
 
 def create_sync_streaming_response(
