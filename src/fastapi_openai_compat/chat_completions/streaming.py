@@ -199,6 +199,18 @@ def _tool_calls_chunk_to_sse(chunk: Any, resp_id: str, model_name: str, created:
     return f"data: {response.model_dump_json()}\n\n"
 
 
+def _is_usage_only_chunk(chunk: Any, content: str, finish_reason: str | None) -> bool:
+    if content != "" or finish_reason is not None or getattr(chunk, "start", False):
+        return False
+    meta = getattr(chunk, "meta", None)
+    return (
+        isinstance(meta, dict)
+        and meta.get("usage") is not None
+        and getattr(chunk, "reasoning", None) is None
+        and getattr(chunk, "tool_call_result", None) is None
+    )
+
+
 class _StreamState:
     """Track usage and formatting state shared by synchronous and asynchronous streams."""
 
@@ -241,6 +253,8 @@ class _StreamState:
         else:
             finish_reason = _get_finish_reason(chunk)
             content = self.chunk_mapper(chunk)
+            if _is_usage_only_chunk(chunk, content, finish_reason):
+                return
             self._id_locked = True
             yield create_sse_data_msg(
                 resp_id=self.resp_id,
