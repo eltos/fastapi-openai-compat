@@ -10,6 +10,11 @@ from httpx import ASGITransport
 from openai import AsyncOpenAI
 
 from fastapi_openai_compat import CompletionResult, create_openai_router
+from fastapi_openai_compat.chat_completions.models import ChatCompletion, Choice, Message
+from fastapi_openai_compat.chat_completions.streaming import (
+    create_async_streaming_response,
+    create_sync_streaming_response,
+)
 
 USAGE1 = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 USAGE2 = {
@@ -160,3 +165,105 @@ def test_invalid_detail_counts_are_omitted(caplog):
         "prompt_tokens_details": {"cached_tokens": 3},
         "completion_tokens_details": {"reasoning_tokens": 1},
     }
+
+
+async def _stream_events(chunks, mode, include_usage):
+    def sync_gen():
+        yield from chunks
+
+    async def async_gen():
+        for chunk in chunks:
+            yield chunk
+
+    if mode == "sync":
+        response = create_sync_streaming_response(sync_gen(), "generated-id", "model", include_usage=include_usage)
+    else:
+        response = create_async_streaming_response(async_gen(), "generated-id", "model", include_usage=include_usage)
+    return [json.loads(part[len("data: ") :]) async for part in response.body_iterator]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("include_usage", [False, True])
+async def test_prebuilt_completion_usage_is_only_emitted_once(mode, include_usage):
+    common = {"id": "upstream-id", "object": "chat.completion.chunk", "created": 123, "model": "model"}
+    content = ChatCompletion(
+        **common, choices=[Choice(index=0, delta=Message(role="assistant", content="hello"))], usage=USAGE1
+    )
+    stop = ChatCompletion(**common, choices=[Choice(index=0, finish_reason="stop")])
+    usage_only = ChatCompletion(**common, choices=[], usage=USAGE2)
+    events = await _stream_events([content, stop, usage_only], mode, include_usage)
+
+    assert len(events) == 2 + int(include_usage)
+    assert events[0]["choices"][0]["delta"]["content"] == "hello"
+    assert events[1]["choices"][0]["finish_reason"] == "stop"
+    assert all(event.get("usage") is None for event in events[:2])
+    assert content.usage == USAGE1
+    assert usage_only.usage == USAGE2
+    if include_usage:
+        assert events[-1]["choices"] == []
+        assert events[-1]["id"] == "upstream-id"
+        assert events[-1]["usage"] == USAGE
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("include_usage", [False, True])
+async def test_haystack_openai_usage_only_chunk_is_not_forwarded(mode, include_usage):
+    from haystack.components.generators.chat.openai import _convert_chat_completion_chunk_to_streaming_chunk
+    from openai.types.chat import ChatCompletionChunk
+
+    common = {"id": "upstream-id", "object": "chat.completion.chunk", "created": 123, "model": "model"}
+    frames = [
+        {**common, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hello"}}]},
+        {**common, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**common, "choices": [], "usage": USAGE1},
+    ]
+    chunks = []
+    for frame in frames:
+        chunks.append(_convert_chat_completion_chunk_to_streaming_chunk(ChatCompletionChunk(**frame), chunks))
+    events = await _stream_events(chunks, mode, include_usage)
+
+    assert len(events) == 2 + int(include_usage)
+    assert events[0]["choices"][0]["delta"]["content"] == "hello"
+    assert events[1]["choices"][0]["finish_reason"] == "stop"
+    if include_usage:
+        assert events[-1]["choices"] == []
+        assert events[-1]["usage"] == USAGE1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_usage_disabled_does_not_read_chunk_usage(mode):
+    class Chunk:
+        content = "hello"
+
+        @property
+        def usage(self):
+            msg = "usage was accessed"
+            raise AssertionError(msg)
+
+        @property
+        def meta(self):
+            msg = "metadata was accessed"
+            raise AssertionError(msg)
+
+    events = await _stream_events([Chunk()], mode, False)
+    assert events[0]["choices"][0]["delta"]["content"] == "hello"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_invalid_usage_does_not_interrupt_stream(mode):
+    chunks = [
+        StreamingChunk(content="first", meta={"usage": {"prompt_tokens": "7", "completion_tokens": 2}}),
+        StreamingChunk(content="second", meta={"usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
+    ]
+    events = await _stream_events(chunks, mode, True)
+    assert [event["choices"][0]["delta"]["content"] for event in events[:2]] == ["first", "second"]
+    assert events[-1]["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_usage_only_completion_does_not_replace_already_sent_id(mode):
+    completion = ChatCompletion(
+        id="upstream-id", object="chat.completion.chunk", created=123, model="model", choices=[], usage=USAGE1
+    )
+    events = await _stream_events([StreamingChunk(content="hello"), completion], mode, True)
+    assert all(event["id"] == "generated-id" for event in events)
