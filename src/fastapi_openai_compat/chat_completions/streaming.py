@@ -68,18 +68,8 @@ def _get_finish_reason(chunk: Any) -> str | None:
     return getattr(chunk, "finish_reason", None)
 
 
-def _get_usage_cumulative(total_usage: dict[str, Any] | None, chunk: Any) -> dict[str, Any] | None:
-    """
-    Extract, normalize and add usage information from a chunk.
-
-    Usage from multiple chunks (e.g. from an agent / tool-calling loop) is cumulated.
-    """
-    raw = getattr(chunk, "usage", None)
-    if not raw:
-        meta = getattr(chunk, "meta", None)
-        raw = meta.get("usage") if isinstance(meta, dict) else None
-    usage = _normalize_usage(raw)
-
+def _add_usage(total_usage: dict[str, Any] | None, usage: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Add a normalized model-call total to the response total."""
     if total_usage is None:
         total_usage = usage
 
@@ -131,6 +121,26 @@ def _normalize_usage(raw: Any) -> dict[str, Any] | None:
         if isinstance(details, dict):
             usage[key] = {k: v for k, v in details.items() if not isinstance(v, bool) and isinstance(v, int) and v >= 0}
     return usage
+
+
+class _UsageTracker:
+    """Accumulate independent usage records and Anthropic message snapshots."""
+
+    def __init__(self) -> None:
+        self._total: dict[str, Any] | None = None
+
+    def add(self, chunk: Any) -> None:
+        """Track usage, respecting Anthropic's cumulative message-delta events."""
+        meta = getattr(chunk, "meta", None)
+        raw = getattr(chunk, "usage", None)
+        if not raw and isinstance(meta, dict):
+            raw = meta.get("usage")
+        self._total = _add_usage(self._total, _normalize_usage(raw))
+
+    def pop(self) -> dict[str, Any] | None:
+        """Return and clear the accumulated usage, including an unfinished message."""
+        total, self._total = self._total, None
+        return total
 
 
 def _tool_call_delta_to_openai(tc: Any) -> dict[str, Any]:
@@ -189,14 +199,58 @@ def _tool_calls_chunk_to_sse(chunk: Any, resp_id: str, model_name: str, created:
     return f"data: {response.model_dump_json()}\n\n"
 
 
-def _final_messages(
-    needs_stop: bool, usage: dict[str, Any] | None, resp_id: str, model_name: str, created: int
-) -> Generator[str, None, None]:
-    """Yield the stream-finalization messages: the finish reason if stop is needed, then the optional usage chunk."""
-    if needs_stop:
-        yield create_sse_data_msg(resp_id=resp_id, model_name=model_name, finish_reason="stop", created=created)
-    if usage is not None:
-        yield create_sse_usage_msg(usage, resp_id, model_name, created=created)
+class _StreamState:
+    """Track usage and formatting state shared by synchronous and asynchronous streams."""
+
+    def __init__(self, resp_id: str, model_name: str, chunk_mapper: ChunkMapper, include_usage: bool) -> None:
+        self.resp_id = resp_id
+        self.model_name = model_name
+        self.chunk_mapper = chunk_mapper
+        self.created = int(time.time())
+        self.usage = _UsageTracker() if include_usage else None
+        self.has_non_completion_chunks = False
+        self.has_explicit_finish = False
+
+    def process(self, chunk: Any) -> Generator[str, None, None]:
+        if self.usage is not None:
+            self.usage.add(chunk)
+
+        if isinstance(chunk, ChatCompletion):
+            yield _completion_to_sse(chunk)
+        elif _is_custom_event(chunk):
+            yield event_to_sse_msg(chunk.to_event_dict())
+        elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
+            yield _reasoning_chunk_to_sse(reasoning_text, self.resp_id, self.model_name, created=self.created)
+            self.has_non_completion_chunks = True
+        elif _has_tool_calls(chunk):
+            yield _tool_calls_chunk_to_sse(chunk, self.resp_id, self.model_name, created=self.created)
+            self.has_non_completion_chunks = True
+            if _get_finish_reason(chunk) is not None:
+                self.has_explicit_finish = True
+        else:
+            finish_reason = _get_finish_reason(chunk)
+            content = self.chunk_mapper(chunk)
+            yield create_sse_data_msg(
+                resp_id=self.resp_id,
+                model_name=self.model_name,
+                chunk_content=content,
+                finish_reason=finish_reason,
+                created=self.created,
+            )
+            self.has_non_completion_chunks = True
+            if finish_reason is not None:
+                self.has_explicit_finish = True
+
+    def finish(self) -> Generator[str, None, None]:
+        """Emit any required stop and final usage chunks."""
+        needs_stop = self.has_non_completion_chunks and not self.has_explicit_finish
+        usage = self.usage.pop() if self.usage is not None else None
+        if needs_stop:
+            yield create_sse_data_msg(
+                resp_id=self.resp_id, model_name=self.model_name, finish_reason="stop", created=self.created
+            )
+        if usage is not None:
+            yield create_sse_usage_msg(usage, self.resp_id, self.model_name, created=self.created)
 
 
 def create_sync_streaming_response(
@@ -230,44 +284,10 @@ def create_sync_streaming_response(
     """
 
     def stream_chunks() -> Generator[str, None, None]:
-        created = int(time.time())
-        has_non_completion_chunks = False
-        has_explicit_finish = False
-        total_usage: dict[str, Any] | None = None
+        state = _StreamState(resp_id, model_name, chunk_mapper, include_usage)
         for chunk in result:
-            if include_usage:
-                total_usage = _get_usage_cumulative(total_usage, chunk)
-            if isinstance(chunk, ChatCompletion):
-                yield _completion_to_sse(chunk)
-            elif _is_custom_event(chunk):
-                yield event_to_sse_msg(chunk.to_event_dict())
-            elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
-                yield _reasoning_chunk_to_sse(reasoning_text, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-            elif _has_tool_calls(chunk):
-                yield _tool_calls_chunk_to_sse(chunk, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-                if _get_finish_reason(chunk) is not None:
-                    has_explicit_finish = True
-            else:
-                finish_reason = _get_finish_reason(chunk)
-                yield create_sse_data_msg(
-                    resp_id=resp_id,
-                    model_name=model_name,
-                    chunk_content=chunk_mapper(chunk),
-                    finish_reason=finish_reason,
-                    created=created,
-                )
-                has_non_completion_chunks = True
-                if finish_reason is not None:
-                    has_explicit_finish = True
-        yield from _final_messages(
-            has_non_completion_chunks and not has_explicit_finish,
-            total_usage if include_usage else None,
-            resp_id,
-            model_name,
-            created,
-        )
+            yield from state.process(chunk)
+        yield from state.finish()
 
     return StreamingResponse(stream_chunks(), media_type="text/event-stream")
 
@@ -303,44 +323,11 @@ def create_async_streaming_response(
     """
 
     async def stream_chunks_async() -> AsyncGenerator[str, None]:
-        created = int(time.time())
-        has_non_completion_chunks = False
-        has_explicit_finish = False
-        total_usage: dict[str, Any] | None = None
+        state = _StreamState(resp_id, model_name, chunk_mapper, include_usage)
         async for chunk in result:
-            if include_usage:
-                total_usage = _get_usage_cumulative(total_usage, chunk)
-            if isinstance(chunk, ChatCompletion):
-                yield _completion_to_sse(chunk)
-            elif _is_custom_event(chunk):
-                yield event_to_sse_msg(chunk.to_event_dict())
-            elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
-                yield _reasoning_chunk_to_sse(reasoning_text, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-            elif _has_tool_calls(chunk):
-                yield _tool_calls_chunk_to_sse(chunk, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-                if _get_finish_reason(chunk) is not None:
-                    has_explicit_finish = True
-            else:
-                finish_reason = _get_finish_reason(chunk)
-                yield create_sse_data_msg(
-                    resp_id=resp_id,
-                    model_name=model_name,
-                    chunk_content=chunk_mapper(chunk),
-                    finish_reason=finish_reason,
-                    created=created,
-                )
-                has_non_completion_chunks = True
-                if finish_reason is not None:
-                    has_explicit_finish = True
-        for message in _final_messages(
-            has_non_completion_chunks and not has_explicit_finish,
-            total_usage if include_usage else None,
-            resp_id,
-            model_name,
-            created,
-        ):
+            for message in state.process(chunk):
+                yield message
+        for message in state.finish():
             yield message
 
     return StreamingResponse(stream_chunks_async(), media_type="text/event-stream")
