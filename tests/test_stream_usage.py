@@ -185,7 +185,7 @@ async def _stream_events(chunks, mode, include_usage):
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("include_usage", [False, True])
 async def test_prebuilt_completion_usage_is_only_emitted_once(mode, include_usage):
-    common = {"id": "upstream-id", "object": "chat.completion.chunk", "created": 123, "model": "model"}
+    common = {"id": "upstream-id", "object": "chat.completion.chunk", "created": 123, "model": "provider-model"}
     content = ChatCompletion(
         **common, choices=[Choice(index=0, delta=Message(role="assistant", content="hello"))], usage=USAGE1
     )
@@ -202,6 +202,8 @@ async def test_prebuilt_completion_usage_is_only_emitted_once(mode, include_usag
     if include_usage:
         assert events[-1]["choices"] == []
         assert events[-1]["id"] == "upstream-id"
+        assert events[-1]["created"] == 123
+        assert events[-1]["model"] == "provider-model"
         assert events[-1]["usage"] == USAGE2
 
 

@@ -282,6 +282,8 @@ class _StreamState:
     def _completion(self, chunk: ChatCompletion) -> Generator[str, None, None]:
         if not self._id_locked:
             self.resp_id = chunk.id
+            self.model_name = chunk.model
+            self.created = chunk.created
         if not chunk.choices and chunk.usage is not None:
             return
         self._id_locked = True
