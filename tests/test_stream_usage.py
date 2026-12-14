@@ -251,6 +251,33 @@ async def test_anthropic_snapshots_are_merged_per_call_and_summed(mode):
     assert events[-1]["usage"] == {"prompt_tokens": 13, "completion_tokens": 6, "total_tokens": 19}
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_anthropic_cache_tokens_are_included_in_prompt_usage(mode):
+    chunks = [
+        StreamingChunk(
+            content="",
+            start=True,
+            meta={
+                "type": "message_start",
+                "message": {
+                    "usage": {
+                        "input_tokens": 5,
+                        "cache_read_input_tokens": 100,
+                        "cache_creation_input_tokens": 20,
+                    }
+                },
+            },
+        ),
+        StreamingChunk(content="hello"),
+        StreamingChunk(content="", meta={"type": "message_delta", "usage": {"output_tokens": 4}}),
+        StreamingChunk(content="", meta={"type": "message_stop"}),
+    ]
+
+    events = await _stream_events(chunks, mode, True)
+
+    assert events[-1]["usage"] == {"prompt_tokens": 125, "completion_tokens": 4, "total_tokens": 129}
+
+
 def test_usage_tracker_flushes_unfinished_anthropic_message_and_resets():
     from fastapi_openai_compat.chat_completions.streaming import _UsageTracker
 

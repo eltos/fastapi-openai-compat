@@ -98,18 +98,22 @@ def _normalize_usage(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     prompt = raw.get("prompt_tokens", raw.get("input_tokens"))
+    cache_creation = raw.get("cache_creation_input_tokens")
+    cache_read = raw.get("cache_read_input_tokens")
     prompt_details = raw.get("prompt_tokens_details", raw.get("input_tokens_details"))
     completion = raw.get("completion_tokens", raw.get("output_tokens"))
     completion_details = raw.get("completion_tokens_details", raw.get("output_tokens_details"))
     total = raw.get("total_tokens")
     if any(
         isinstance(count, bool) or not isinstance(count, int) or count < 0
-        for count in (prompt, completion, total)
+        for count in (prompt, completion, total, cache_creation, cache_read)
         if count is not None
     ):
         return None
     if prompt is None and completion is None and total is None:
         return None
+    if "input_tokens" in raw:
+        prompt = (prompt or 0) + (cache_creation or 0) + (cache_read or 0)
     if total is None:
         total = (prompt or 0) + (completion or 0)
     usage: dict[str, Any] = {
