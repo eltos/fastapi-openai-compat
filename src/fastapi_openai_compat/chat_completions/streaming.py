@@ -133,6 +133,7 @@ class _UsageTracker:
     def __init__(self) -> None:
         self._total: dict[str, Any] | None = None
         self._anthropic: dict[str, Any] = {}
+        self._completion_usage: dict[str, dict[str, Any] | None] = {}
 
     def _flush_anthropic(self) -> None:
         self._total = _add_usage(self._total, _normalize_usage(self._anthropic))
@@ -148,8 +149,22 @@ class _UsageTracker:
             elif value is not None:
                 self._anthropic[key] = value
 
+    def _flush_completion(self) -> None:
+        for usage in self._completion_usage.values():
+            self._total = _add_usage(self._total, _normalize_usage(usage))
+        self._completion_usage = {}
+
+    def _update_completion(self, chunk: ChatCompletion) -> None:
+        if usage := chunk.usage:
+            if chunk.choices:  # accumulate usage from regular content chunks
+                self._completion_usage[chunk.id] = _add_usage(self._completion_usage.get(chunk.id), usage)
+            else:  # Usage-only chunk report final total, so use that instead
+                self._completion_usage[chunk.id] = usage
+
     def add(self, chunk: Any) -> None:
         """Track usage, respecting Anthropic's cumulative message-delta events."""
+
+        # Handle Anthropic's cumulative message-delta events
         meta = getattr(chunk, "meta", None)
         if isinstance(meta, dict):
             event_type = meta.get("type")
@@ -163,6 +178,13 @@ class _UsageTracker:
             if event_type == "message_stop":
                 self._flush_anthropic()
                 return
+
+        # Handle usage repeated for the same ID
+        if isinstance(chunk, ChatCompletion):
+            self._update_completion(chunk)
+            return
+
+        # Count regular usage
         raw = getattr(chunk, "usage", None)
         if not raw and isinstance(meta, dict):
             raw = meta.get("usage")
@@ -171,6 +193,7 @@ class _UsageTracker:
     def pop(self) -> dict[str, Any] | None:
         """Return and clear the accumulated usage, including an unfinished message."""
         self._flush_anthropic()
+        self._flush_completion()
         total, self._total = self._total, None
         return total
 

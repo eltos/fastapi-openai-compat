@@ -202,7 +202,7 @@ async def test_prebuilt_completion_usage_is_only_emitted_once(mode, include_usag
     if include_usage:
         assert events[-1]["choices"] == []
         assert events[-1]["id"] == "upstream-id"
-        assert events[-1]["usage"] == USAGE
+        assert events[-1]["usage"] == USAGE2
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
